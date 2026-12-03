@@ -30,6 +30,10 @@ CLUSTER_THRESHOLD = 0.28
 # Full re-clustering is O(n^2) memory; above this face count keep greedy results.
 MAX_RECLUSTER_FACES = 4000
 DETECTION_SCORE_THRESHOLD = 0.8
+# A second pass recovers candidates rejected by the conservative first pass.
+# Keep this floor well above zero: NMS removes duplicates, not arbitrary false positives.
+SECOND_PASS_DETECTION_SCORE_THRESHOLD = 0.55
+DETECTION_NMS_IOU_THRESHOLD = 0.4
 MAX_DETECTION_SIDE = 1280
 MIN_FACE_SIZE = 24
 # At most this many embeddings per person are kept in memory for matching.
@@ -43,6 +47,83 @@ TAG_DATETIME_ORIGINAL = 36867
 TAG_DATETIME = 306
 # GPS IFD tags: latitude/longitude and their N/S, E/W reference.
 GPS_LAT_REF, GPS_LAT, GPS_LON_REF, GPS_LON = 1, 2, 3, 4
+
+
+def _box_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """Intersection-over-union for two YuNet (x, y, width, height) boxes."""
+    left = max(float(a[0]), float(b[0]))
+    top = max(float(a[1]), float(b[1]))
+    right = min(float(a[0] + a[2]), float(b[0] + b[2]))
+    bottom = min(float(a[1] + a[3]), float(b[1] + b[3]))
+    intersection = max(0.0, right - left) * max(0.0, bottom - top)
+    area_a = max(0.0, float(a[2])) * max(0.0, float(a[3]))
+    area_b = max(0.0, float(b[2])) * max(0.0, float(b[3]))
+    union = area_a + area_b - intersection
+    return intersection / union if union > 0.0 else 0.0
+
+
+def _merge_face_detections(
+    *batches: np.ndarray | None,
+    nms_threshold: float = DETECTION_NMS_IOU_THRESHOLD,
+) -> np.ndarray | None:
+    """Merge YuNet batches, apply a confidence floor, then confidence-ordered NMS.
+
+    YuNet rows contain 15 values: box, five landmarks, and confidence. NMS is
+    deliberately limited to highly overlapping boxes so nearby distinct faces
+    are retained. The highest-confidence member of a duplicate group wins.
+    """
+    present = [
+        np.asarray(batch, dtype=np.float32).reshape(-1, 15)
+        for batch in batches
+        if batch is not None and np.asarray(batch).size
+    ]
+    if not present:
+        return None
+
+    detections = np.concatenate(present, axis=0)
+    valid = (
+        np.isfinite(detections).all(axis=1)
+        & (detections[:, 2] > 0)
+        & (detections[:, 3] > 0)
+        & (detections[:, 14] >= SECOND_PASS_DETECTION_SCORE_THRESHOLD)
+    )
+    detections = detections[valid]
+    if not len(detections):
+        return None
+
+    order = np.argsort(-detections[:, 14], kind="stable")
+    kept: list[int] = []
+    while len(order):
+        current = int(order[0])
+        kept.append(current)
+        remaining = order[1:]
+        order = np.asarray(
+            [
+                idx for idx in remaining
+                if _box_iou(detections[current, :4], detections[int(idx), :4])
+                <= nms_threshold
+            ],
+            dtype=int,
+        )
+    return detections[kept]
+
+
+def _detect_faces_with_second_pass(
+    detector: cv2.FaceDetectorYN, image: np.ndarray
+) -> np.ndarray | None:
+    """Run the normal YuNet pass plus a lower-threshold recovery pass.
+
+    The detector's configured production threshold is restored even if the
+    second detection call fails.
+    """
+    detector.setInputSize((image.shape[1], image.shape[0]))
+    _, primary = detector.detect(image)
+    try:
+        detector.setScoreThreshold(SECOND_PASS_DETECTION_SCORE_THRESHOLD)
+        _, secondary = detector.detect(image)
+    finally:
+        detector.setScoreThreshold(DETECTION_SCORE_THRESHOLD)
+    return _merge_face_detections(primary, secondary)
 
 
 def read_taken_at(path: str) -> float | None:
@@ -341,8 +422,7 @@ class Analyzer:
             scale = MAX_DETECTION_SIDE / max(width, height)
             detect_img = cv2.resize(image, (round(width * scale), round(height * scale)))
 
-        detector.setInputSize((detect_img.shape[1], detect_img.shape[0]))
-        _, detections = detector.detect(detect_img)
+        detections = _detect_faces_with_second_pass(detector, detect_img)
 
         photo_id = upsert_photo(
             db, path, width, height, mtime,
