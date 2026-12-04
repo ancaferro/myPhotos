@@ -118,9 +118,12 @@ def _detect_faces_with_second_pass(
     """
     detector.setInputSize((image.shape[1], image.shape[0]))
     _, primary = detector.detect(image)
+    secondary = None
     try:
         detector.setScoreThreshold(SECOND_PASS_DETECTION_SCORE_THRESHOLD)
         _, secondary = detector.detect(image)
+    except Exception as exc:  # noqa: BLE001 - recovery pass must not discard primary results
+        log.warning("second face-detection pass failed; keeping primary detections: %s", exc)
     finally:
         detector.setScoreThreshold(DETECTION_SCORE_THRESHOLD)
     return _merge_face_detections(primary, secondary)
