@@ -1,13 +1,18 @@
 """Tests for analyzer helpers: file scan, clustering and recluster mapping."""
 
 import numpy as np
+import pytest
 
 import analyzer
 from analyzer import (
+    DETECTION_SCORE_THRESHOLD,
+    SECOND_PASS_DETECTION_SCORE_THRESHOLD,
     GREEDY_THRESHOLD,
     MAX_EMBEDDINGS_PER_PERSON,
     Analyzer,
     _average_linkage,
+    _detect_faces_with_second_pass,
+    _merge_face_detections,
     _normalize,
     scan_image_files,
 )
@@ -264,3 +269,94 @@ class TestRecluster:
         Analyzer()._recluster(conn, confirmed_ids=set())  # over the cap: no-op
         assert conn.execute("SELECT person_id FROM faces").fetchone()[0] == 1
         conn.close()
+
+
+
+class _FakeYuNet:
+    def __init__(self, batches, fail_on_call=None):
+        self.batches = iter(batches)
+        self.threshold = DETECTION_SCORE_THRESHOLD
+        self.fail_on_call = fail_on_call
+        self.calls = 0
+
+    def setInputSize(self, size):
+        self.input_size = size
+
+    def setScoreThreshold(self, threshold):
+        self.threshold = threshold
+
+    def detect(self, image):
+        self.calls += 1
+        if self.calls == self.fail_on_call:
+            raise RuntimeError("synthetic detector failure")
+        return 1, next(self.batches)
+
+
+def _detection(x, y, width, height, score):
+    row = np.zeros(15, dtype=np.float32)
+    row[:4] = [x, y, width, height]
+    row[14] = score
+    return row
+
+
+class TestSecondPassDetection:
+    def test_second_pass_recovers_candidate_and_nms_keeps_best_duplicate(self):
+        primary = np.stack([_detection(10, 10, 40, 40, 0.93)])
+        secondary = np.stack([
+            _detection(11, 11, 40, 40, 0.86),  # duplicate of primary
+            _detection(100, 10, 35, 35, 0.61),  # additional lower-score face
+        ])
+        detector = _FakeYuNet([primary, secondary])
+
+        detections = _detect_faces_with_second_pass(
+            detector, np.zeros((160, 240, 3), dtype=np.uint8)
+        )
+
+        assert detections is not None
+        assert len(detections) == 2
+        assert detections[:, 14].tolist() == pytest.approx([0.93, 0.61])
+        assert detector.calls == 2
+        assert detector.threshold == DETECTION_SCORE_THRESHOLD
+        assert detector.input_size == (240, 160)
+
+    def test_confidence_floor_rejects_weak_candidate(self):
+        candidates = np.stack([
+            _detection(10, 10, 30, 30, 0.54),
+            _detection(80, 10, 30, 30, SECOND_PASS_DETECTION_SCORE_THRESHOLD),
+        ])
+
+        detections = _merge_face_detections(candidates)
+
+        assert detections is not None
+        assert len(detections) == 1
+        assert detections[0, 14] == pytest.approx(
+            SECOND_PASS_DETECTION_SCORE_THRESHOLD
+        )
+
+    def test_second_pass_failure_falls_back_to_primary_detections(self):
+        primary = np.stack([
+            _detection(10, 10, 30, 30, 0.91),
+            _detection(55, 10, 30, 30, 0.84),
+        ])
+        detector = _FakeYuNet([primary], fail_on_call=2)
+
+        detections = _detect_faces_with_second_pass(
+            detector, np.zeros((80, 100, 3), dtype=np.uint8)
+        )
+
+        assert detections is not None
+        assert len(detections) == 2
+        assert detections[:, 14].tolist() == pytest.approx([0.91, 0.84])
+        assert detector.calls == 2
+        assert detector.threshold == DETECTION_SCORE_THRESHOLD
+
+    def test_non_overlapping_nearby_faces_are_not_suppressed(self):
+        candidates = np.stack([
+            _detection(10, 10, 30, 30, 0.9),
+            _detection(43, 10, 30, 30, 0.7),
+        ])
+
+        detections = _merge_face_detections(candidates)
+
+        assert detections is not None
+        assert len(detections) == 2
