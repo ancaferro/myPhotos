@@ -333,15 +333,21 @@ class TestSecondPassDetection:
             SECOND_PASS_DETECTION_SCORE_THRESHOLD
         )
 
-    def test_threshold_is_restored_when_second_pass_raises(self):
-        primary = np.stack([_detection(10, 10, 30, 30, 0.91)])
+    def test_second_pass_failure_falls_back_to_primary_detections(self):
+        primary = np.stack([
+            _detection(10, 10, 30, 30, 0.91),
+            _detection(55, 10, 30, 30, 0.84),
+        ])
         detector = _FakeYuNet([primary], fail_on_call=2)
 
-        with pytest.raises(RuntimeError, match="synthetic detector failure"):
-            _detect_faces_with_second_pass(
-                detector, np.zeros((80, 80, 3), dtype=np.uint8)
-            )
+        detections = _detect_faces_with_second_pass(
+            detector, np.zeros((80, 100, 3), dtype=np.uint8)
+        )
 
+        assert detections is not None
+        assert len(detections) == 2
+        assert detections[:, 14].tolist() == pytest.approx([0.91, 0.84])
+        assert detector.calls == 2
         assert detector.threshold == DETECTION_SCORE_THRESHOLD
 
     def test_non_overlapping_nearby_faces_are_not_suppressed(self):
